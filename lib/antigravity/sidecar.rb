@@ -3,6 +3,7 @@
 require "thread"
 require "json"
 require "fileutils"
+require "time" # Time#iso8601 is not core before Ruby 3.4
 
 module Antigravity
   module Sidecar
