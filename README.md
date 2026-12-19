@@ -2,6 +2,8 @@ The Antigravity Ruby SDK is an unofficial, community project. It is **not** an o
 
 # 💎 Antigravity Ruby SDK
 
+[![CI](https://github.com/palladius/antigravity-ruby-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/palladius/antigravity-ruby-sdk/actions/workflows/ci.yml)
+
 <p align="center">
   <img src="docs/images/logo.jpg" alt="Ruby Antigravity Logo" width="350"/>
 </p>

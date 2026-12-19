@@ -1,0 +1,24 @@
+# 🧪 Unit suite on every push / PR, across supported Rubies (GHI #30).
+# Integration specs (need localharness + GEMINI_API_KEY) are excluded.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rspec:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ['3.2', '3.3', '3.4', 'head']
+    continue-on-error: ${{ matrix.ruby == 'head' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+      - name: Unit specs
+        run: bundle exec rspec --tag '~integration' spec/
