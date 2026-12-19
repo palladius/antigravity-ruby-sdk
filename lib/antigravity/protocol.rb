@@ -107,23 +107,33 @@ module Antigravity
     class << self
       private
 
+      # ClientInfo mirrors the Python SDK:
+      #   os         = platform.system().lower()  → "linux" | "darwin" | "windows"
+      #   os_version = platform.release()         → kernel release (uname -r)
       def encode_client_info
         buf = ''.b
         buf << encode_string_field(1, 'ruby')
         buf << encode_string_field(2, Antigravity::VERSION)
         buf << encode_string_field(3, RUBY_VERSION)
         buf << encode_string_field(4, ruby_platform_os)
-        buf << encode_string_field(5, RUBY_PLATFORM)
+        buf << encode_string_field(5, os_release)
         buf
       end
 
-      def ruby_platform_os
-        case RUBY_PLATFORM
-        when /darwin/i then 'macos'
+      def ruby_platform_os(platform = RUBY_PLATFORM)
+        case platform
+        when /darwin/i then 'darwin'
         when /linux/i  then 'linux'
-        when /win/i    then 'windows'
-        else RUBY_PLATFORM
+        when /mingw|mswin|cygwin|windows/i then 'windows'
+        else platform.to_s.split('-').last.to_s.downcase
         end
+      end
+
+      def os_release
+        require 'etc'
+        Etc.uname[:release].to_s
+      rescue StandardError, NotImplementedError
+        ''
       end
 
       # Encode a string field: tag + varint length + UTF-8 bytes

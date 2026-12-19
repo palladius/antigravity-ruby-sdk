@@ -51,6 +51,87 @@ RSpec.describe Antigravity::Connection::LocalConnection do
     end
   end
 
+  # Proto-audit drift #10: Python drains harness stderr in a daemon thread.
+  # Without a drain, a chatty harness fills the ~64KB pipe and blocks forever.
+  describe 'stderr drain' do
+    it 'drains stderr continuously so the writer never blocks, keeping a bounded tail' do
+      connection = described_class.new(binary_path: '/fake/binary')
+      r, w = IO.pipe
+      connection.instance_variable_set(:@stderr, r)
+      connection.send(:start_stderr_reader!)
+
+      writer = Thread.new do
+        5_000.times { |i| w.puts("harness log line #{i} #{'x' * 80}") } # ~500KB >> pipe buffer
+        w.close
+      end
+
+      expect(writer.join(5)).not_to be_nil, 'stderr writer blocked: pipe not drained'
+      connection.send(:join_stderr_reader, 2)
+
+      tail = connection.stderr_tail
+      expect(tail).to include('harness log line 4999')
+      expect(tail).not_to include('harness log line 0 ')
+      expect(tail.lines.size).to be <= described_class::STDERR_TAIL_LINES
+    ensure
+      r&.close rescue nil
+    end
+
+    it 'includes the stderr tail in HarnessHandshakeError' do
+      connection = described_class.new(binary_path: '/fake/binary')
+      r, w = IO.pipe
+      connection.instance_variable_set(:@stdin, double('stdin', write: nil, flush: nil, close: nil))
+      connection.instance_variable_set(:@stdout, double('stdout', close: nil))
+      connection.instance_variable_set(:@stderr, r)
+      connection.send(:start_stderr_reader!)
+      w.puts('FATAL: invalid InputConfig')
+      w.close
+
+      allow(Antigravity::Protocol).to receive(:read_length_prefixed)
+        .and_raise(Antigravity::ProtocolError, 'EOF reading length prefix')
+
+      expect { connection.send(:perform_handshake!) }
+        .to raise_error(Antigravity::HarnessHandshakeError, /FATAL: invalid InputConfig/)
+    end
+  end
+
+  # Proto-audit drift #15: the per-session storage tmpdir was never removed.
+  describe 'storage tmpdir cleanup' do
+    before do
+      allow(Antigravity::Protocol).to receive(:encode_input_config).and_return('config')
+      allow(Antigravity::Protocol).to receive(:read_length_prefixed).and_return('frame')
+      allow(Antigravity::Protocol).to receive(:decode_output_config).and_return({ port: 1234, api_key: 'key' })
+    end
+
+    it 'removes the storage directory on disconnect!' do
+      connection = described_class.new(binary_path: '/fake/binary')
+      io = double('io', write: nil, flush: nil, close: nil)
+      connection.instance_variable_set(:@stdin, io)
+      connection.instance_variable_set(:@stdout, io)
+
+      connection.send(:perform_handshake!)
+      dir = connection.storage_directory
+      expect(File.directory?(dir)).to be true
+
+      connection.disconnect!
+      expect(File.exist?(dir)).to be false
+    end
+
+    it 'removes the storage directory when the handshake fails' do
+      connection = described_class.new(binary_path: '/fake/binary')
+      io = double('io', write: nil, flush: nil, close: nil)
+      connection.instance_variable_set(:@stdin, io)
+      connection.instance_variable_set(:@stdout, io)
+      allow(Antigravity::Protocol).to receive(:read_length_prefixed).and_raise(Antigravity::ProtocolError, 'EOF')
+
+      created = nil
+      allow(Dir).to receive(:mktmpdir).and_wrap_original { |m, *a| created = m.call(*a) }
+
+      expect { connection.send(:perform_handshake!) }.to raise_error(Antigravity::HarnessHandshakeError)
+      expect(created).not_to be_nil
+      expect(File.exist?(created)).to be false
+    end
+  end
+
   # Helper to temporarily override ENV
   def with_env(overrides, &block)
     old_values = {}

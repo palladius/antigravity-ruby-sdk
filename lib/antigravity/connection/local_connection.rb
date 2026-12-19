@@ -25,7 +25,10 @@ module Antigravity
 
       HARNESS_SUBCOMMAND = 'localharness'
 
-      attr_reader :port, :api_key, :pid
+      # Max harness stderr lines kept in memory for diagnostics (ring buffer).
+      STDERR_TAIL_LINES = 200
+
+      attr_reader :port, :api_key, :pid, :storage_directory
 
       def initialize(binary_path: nil)
         @binary_path = binary_path || self.class.find_binary!
@@ -36,6 +39,15 @@ module Antigravity
         @stdout = nil
         @stderr = nil
         @connected = false
+        @storage_directory = nil
+        @stderr_lines = []
+        @stderr_mutex = Mutex.new
+        @stderr_thread = nil
+      end
+
+      # Last lines the harness wrote to stderr (newline-joined), for error messages.
+      def stderr_tail
+        @stderr_mutex.synchronize { @stderr_lines.join("\n") }
       end
 
       # --- Binary Discovery ---
@@ -116,16 +128,47 @@ module Antigravity
 
         @stdin, @stdout, @stderr, @wait_thread = Open3.popen3(*cmd)
         @pid = @wait_thread.pid
+        start_stderr_reader!
       rescue Errno::ENOENT => e
         raise HarnessNotFoundError, "Failed to spawn localharness: #{e.message}"
       end
 
+      # Proto-audit drift #10: like the Python SDK, drain harness stderr in a
+      # background thread. Otherwise a chatty harness fills the ~64KB pipe buffer
+      # and blocks forever. The last STDERR_TAIL_LINES lines are kept for errors.
+      def start_stderr_reader!
+        return unless @stderr
+
+        io = @stderr
+        @stderr_thread = Thread.new do
+          Thread.current.report_on_exception = false
+          Thread.current.name = 'localharness-stderr'
+          io.each_line do |line|
+            @stderr_mutex.synchronize do
+              @stderr_lines << line.scrub.chomp
+              @stderr_lines.shift while @stderr_lines.size > STDERR_TAIL_LINES
+            end
+          end
+        rescue IOError, SystemCallError
+          nil # stream closed
+        end
+      end
+
+      def join_stderr_reader(timeout)
+        @stderr_thread&.join(timeout)
+      end
+
+      def stderr_detail
+        tail = stderr_tail.strip
+        tail.empty? ? '' : " Stderr: #{tail}"
+      end
+
       def perform_handshake!
-        storage_dir = Dir.mktmpdir('antigravity-ruby-')
+        @storage_directory = Dir.mktmpdir('antigravity-ruby-')
 
         # Send InputConfig via stdin
         input_config = Protocol.encode_input_config(
-          storage_directory: storage_dir,
+          storage_directory: @storage_directory,
           bind_address: 'localhost'
         )
         @stdin.write(input_config)
@@ -137,17 +180,10 @@ module Antigravity
         @port = output[:port]
         @api_key = output[:api_key]
 
-        raise HarnessHandshakeError, "Harness returned port=0" if @port == 0
-      rescue IOError, Errno::EPIPE, ProtocolError => e
-        # Capture stderr for diagnostics
-        stderr_output = begin
-          @stderr&.read_nonblock(4096)
-        rescue EOFError, IOError, Errno::EAGAIN
-          nil
-        end
+        raise ProtocolError, 'Harness returned port=0' if @port.to_i.zero?
+      rescue IOError, SystemCallError, ProtocolError => e
         kill_process!
-        detail = stderr_output ? " Stderr: #{stderr_output.strip}" : ''
-        raise HarnessHandshakeError, "Stdio handshake failed: #{e.message}#{detail}"
+        raise HarnessHandshakeError, "Stdio handshake failed: #{e.message}#{stderr_detail}"
       end
 
       def connect_websocket!
@@ -155,7 +191,7 @@ module Antigravity
         @ws_client.connect!
       rescue => e
         kill_process!
-        raise ProtocolError, "WebSocket connection failed: #{e.message}"
+        raise ProtocolError, "WebSocket connection failed: #{e.message}#{stderr_detail}"
       end
 
       def process_alive?
@@ -167,16 +203,33 @@ module Antigravity
         false
       end
 
+      # Teardown order mirrors the Python SDK: close stdin (the Go main loop exits on
+      # EOF), wait, escalate TERM -> KILL, then let the stderr reader hit EOF so the
+      # tail is complete, and finally remove the per-session storage directory.
       def kill_process!
-        [@stdin, @stdout, @stderr].each { |io| io&.close rescue nil }
-        Process.kill('TERM', @pid) if @pid && process_alive?
-        @wait_thread&.join(5)
-        Process.kill('KILL', @pid) if @pid && process_alive?
+        [@stdin, @stdout].each { |io| io&.close rescue nil }
+        if @pid
+          @wait_thread&.join(2) # graceful exit after stdin EOF
+          Process.kill('TERM', @pid) if process_alive?
+          @wait_thread&.join(5)
+          Process.kill('KILL', @pid) if process_alive?
+        end
       rescue Errno::ESRCH, Errno::EPERM
         # Already dead, fine
       ensure
+        join_stderr_reader(1)
+        @stderr&.close rescue nil
         @pid = nil
         @stdin = @stdout = @stderr = nil
+        cleanup_storage_directory!
+      end
+
+      # Proto-audit drift #15: the per-session tmpdir used to leak on every connect.
+      def cleanup_storage_directory!
+        return unless @storage_directory
+
+        FileUtils.rm_rf(@storage_directory)
+        @storage_directory = nil
       end
     end
   end

@@ -50,6 +50,48 @@ RSpec.describe Antigravity::Protocol do
     end
   end
 
+  # Proto-audit drift #15: ClientInfo must match the Python SDK
+  # (os = platform.system().lower(), os_version = platform.release()).
+  describe 'ClientInfo' do
+    # Decode length-delimited fields of a protobuf message into {field => [bytes]}.
+    def decode_fields(buf)
+      fields = Hash.new { |h, k| h[k] = [] }
+      pos = 0
+      while pos < buf.bytesize
+        tag, pos = described_class.send(:decode_varint, buf, pos)
+        raise "unexpected wire type #{tag & 7}" unless (tag & 7) == 2
+
+        len, pos = described_class.send(:decode_varint, buf, pos)
+        fields[tag >> 3] << buf.byteslice(pos, len)
+        pos += len
+      end
+      fields
+    end
+
+    let(:client_info) do
+      payload = described_class.encode_input_config(storage_directory: '/tmp/x')[4..]
+      decode_fields(decode_fields(payload)[4].first)
+    end
+
+    it 'sends language, SDK version and Ruby version' do
+      expect(client_info[1]).to eq(['ruby'])
+      expect(client_info[2]).to eq([Antigravity::VERSION])
+      expect(client_info[3]).to eq([RUBY_VERSION])
+    end
+
+    it 'sends os_version as the kernel release (uname -r), not RUBY_PLATFORM' do
+      require 'etc'
+      expect(client_info[5]).to eq([Etc.uname[:release]])
+    end
+
+    it 'maps RUBY_PLATFORM to Python platform.system().lower() names' do
+      expect(described_class.send(:ruby_platform_os, 'x86_64-linux')).to eq('linux')
+      expect(described_class.send(:ruby_platform_os, 'arm64-darwin23')).to eq('darwin')
+      expect(described_class.send(:ruby_platform_os, 'x64-mingw-ucrt')).to eq('windows')
+      expect(described_class.send(:ruby_platform_os, 'x64-mswin64_140')).to eq('windows')
+    end
+  end
+
   # Helper to produce varint bytes for building test fixtures
   def encode_varint(value)
     bytes = []

@@ -22,13 +22,41 @@ module Antigravity
         @frame_buffer = WebSocket::Frame::Incoming::Client.new
       end
 
-      # Open the WebSocket connection to ws://localhost:<port>/
-      def connect!
-        @socket = TCPSocket.new('127.0.0.1', @port)
+      # Python SDK tries localhost first, then 127.0.0.1 (some envs don't resolve localhost).
+      HOSTS = %w[localhost 127.0.0.1].freeze
+      # Python SDK: _MAX_WEBSOCKET_CONNECT_RETRIES = 5, sleep 0.1 * 2**attempt.
+      # The harness may need a moment to start listening after writing OutputConfig.
+      DEFAULT_CONNECT_RETRIES = 5
+      DEFAULT_CONNECT_BACKOFF = 0.1
+
+      # Open the WebSocket connection to ws://localhost:<port>/ (fallback 127.0.0.1),
+      # retrying with exponential backoff.
+      def connect!(retries: DEFAULT_CONNECT_RETRIES, backoff: DEFAULT_CONNECT_BACKOFF)
+        last_error = nil
+        retries.times do |attempt|
+          HOSTS.each do |host|
+            begin
+              return open_websocket(host)
+            rescue SystemCallError, SocketError, IOError, ProtocolError => e
+              last_error = e
+              @socket&.close rescue nil
+              @socket = nil
+            end
+          end
+          sleep(backoff * (2**attempt)) if attempt < retries - 1
+        end
+        raise ProtocolError,
+              "Failed to connect to WebSocket at ws://localhost:#{@port}/ after #{retries} attempts: " \
+              "#{last_error&.class}: #{last_error&.message}"
+      end
+
+      def open_websocket(host)
+        @socket = TCPSocket.new(host, @port)
+        @frame_buffer = WebSocket::Frame::Incoming::Client.new
 
         # Build and send the HTTP upgrade handshake
         @handshake = WebSocket::Handshake::Client.new(
-          url: "ws://127.0.0.1:#{@port}/",
+          url: "ws://#{host}:#{@port}/",
           headers: { 'x-goog-api-key' => @api_key }
         )
         @socket.write(@handshake.to_s)
@@ -50,6 +78,7 @@ module Antigravity
         @connected = true
         self
       end
+      private :open_websocket
 
       def connected?
         @connected && @socket && !@socket.closed?
@@ -75,6 +104,12 @@ module Antigravity
         last_activity = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
         loop do
+          # Proto-audit drift #9: one socket read can carry several frames. Hand out
+          # already-decoded frames BEFORE blocking in IO.select, otherwise they sit in
+          # @frame_buffer until unrelated bytes arrive (or the read times out).
+          result = next_buffered_message
+          return result.last if result
+
           now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           remaining = deadline - now
           raise ProtocolError, 'WebSocket read timeout' if remaining <= 0
@@ -83,42 +118,49 @@ module Antigravity
             return nil
           end
 
-          select_time = [remaining, 0.5].min
-          if idle_timeout
-            idle_rem = idle_timeout - (now - last_activity)
-            select_time = [select_time, idle_rem].min if idle_rem > 0
+          # Try a non-blocking read first: bytes may already sit in Ruby's IO buffer
+          # (e.g. read ahead by #gets during the handshake) where IO.select can't see them.
+          data = @socket.read_nonblock(16384, exception: false)
+          if data == :wait_readable
+            select_time = [remaining, 0.5].min
+            if idle_timeout
+              idle_rem = idle_timeout - (now - last_activity)
+              select_time = [select_time, idle_rem].min if idle_rem > 0
+            end
+            IO.select([@socket], nil, nil, [select_time, 0.05].max)
+            next
           end
 
-          ready = IO.select([@socket], nil, nil, [select_time, 0.05].max)
-          next unless ready
-
-          data = @socket.read_nonblock(16384, exception: false)
-          case data
-          when :wait_readable then next
-          when nil
+          if data.nil?
             @connected = false
             return nil
           end
 
           last_activity = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           @frame_buffer << data
-
-          while (frame = @frame_buffer.next)
-            case frame.type
-            when :text
-              return JSON.parse(frame.data, symbolize_names: true)
-            when :ping
-              pong = WebSocket::Frame::Outgoing::Client.new(
-                data: frame.data, type: :pong, version: @handshake.version
-              )
-              @socket.write(pong.to_s)
-            when :close
-              @connected = false
-              return nil
-            end
-          end
         end
       end
+
+      # Returns [:msg, hash] for a decoded text frame, [:msg, nil] on close,
+      # or nil when no complete frame is buffered.
+      def next_buffered_message
+        while (frame = @frame_buffer.next)
+          case frame.type
+          when :text
+            return [:msg, JSON.parse(frame.data, symbolize_names: true)]
+          when :ping
+            pong = WebSocket::Frame::Outgoing::Client.new(
+              data: frame.data, type: :pong, version: @handshake.version
+            )
+            @socket.write(pong.to_s)
+          when :close
+            @connected = false
+            return [:msg, nil]
+          end
+        end
+        nil
+      end
+      private :next_buffered_message
 
       # Read messages in a loop, yielding each parsed JSON.
       # Stops when block returns :stop, connection closes, or timeout.
