@@ -152,8 +152,11 @@ end
 # Importing permissions from Gemini CLI config.json
 policy = Antigravity::Policy.from_gemini_config('~/.gemini/config/config.json')
 
-# Exporting any policy to human-readable Ruby DSL string
+# Exporting any policy to human-readable Ruby DSL string (save_ruby_dsl(path) writes it)
 puts policy.to_ruby_dsl
+
+# Predicates: cmd/cmds (substring), path/paths (glob, ~ expanded), args_match(key: /re/)
+Antigravity.policy { deny_all; allow :read_file, when: paths('docs/*', '~/notes/*') }
 ```
 
 ---

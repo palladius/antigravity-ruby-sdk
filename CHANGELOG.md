@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-19 🛡️ Policy suite green again
+### Fixes
+* 🐛 **Tool aliases now resolve in `Policy#evaluate` too** (root cause of 8 policy/dsl spec failures): rules were stored under the harness name (`allow :read_file` → `:view_file`) but `evaluate(:read_file)` compared the raw name, so aliased rules never matched and fell through to `allow_all`/deny. Confirm handlers still receive the name as passed.
+* 🐛 **`:riccardo` preset, `Policy.from_gemini_config`, `Policy#to_ruby_dsl` / `#save_ruby_dsl`, `cmds`/`paths`** were documented (SKILL.md, conductor track) and spec'd but missing from `lib/` (`policy/riccardo.rb` was never required and used `cmd(%w[...])`, which never matches, plus an undefined `confirm_all`). Implemented them; specs were correct and are unchanged.
+* 🏠 `path` globs and arguments expand `~`; `cmd`/`path` accept arrays.
+
 ## [0.8.4] - 2026-12-19 🔌 Talk to today's localharness again (GHI #34)
 ### Fixes
 * 🐛 **`Agent#ask` no longer hangs until `WebSocket read timeout`**: the prompt is now sent as `{userInput: {parts: [{text: ...}]}}` (`InputEvent.user_input` is a `UserInput` message in the harness proto). The old bare-string payload was silently dropped by localharness (verified on PyPI `google-antigravity` 0.1.21 and 0.1.24).

@@ -211,6 +211,25 @@ end
 
 ---
 
+## Policies
+
+Tool calls are gated by a declarative `Antigravity::Policy` (precedence, not order: specific tool > wildcard, `when:` > none, deny > confirm > allow; no match = deny; `confirm` without an `on_confirm` handler = deny).
+
+```ruby
+policy = Antigravity.policy do
+  deny_all
+  allow :read_file, when: paths('docs/*', '~/git/sre/*')   # ~ is expanded
+  deny  :write_file, when: path('.env')
+  allow :run_command, when: cmds('git status', 'just test') # substring match
+end
+policy.evaluate(:view_file, { path: 'docs/a.md' }) # => { status: :allow }
+```
+
+* Aliases (`read_file`→`view_file`, `write_file`/`create_file`→`write_to_file`, `shell`→`run_command`, ...) are resolved both in rules and in `evaluate`.
+* Presets: `Policy.preset(:cautious | :console | :default | :turbo | :test | :auto | :riccardo)`.
+* `Policy.from_gemini_config('~/.gemini/config/config.json', limit: nil)` imports Gemini CLI `autoApprovedPermissions` (`unsandboxed(...)`, `read_file(...)`, `write_file(...)`, `mcp(...)`).
+* `policy.to_ruby_dsl` / `policy.save_ruby_dsl('out/policy.rb')` export a policy as loadable Ruby DSL (custom lambdas are emitted as comments).
+
 ## Configuration
 
 ### Environment Variables

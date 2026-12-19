@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'json'
+require 'fileutils'
 require_relative 'policy/constants'
 
 module Antigravity
@@ -36,13 +38,17 @@ module Antigravity
     # Rule — a single allow/deny/confirm entry in a policy.
     # ------------------------------------------------------------------
     class Rule
-      attr_reader :action, :tool_name, :condition, :handler
+      attr_reader :action, :tool_name, :condition, :handler, :display_name
 
-      def initialize(action, tool_name = nil, condition: nil, handler: nil)
+      # @param display_name [Symbol, nil] the tool name as written in the DSL
+      #   (e.g. :read_file), kept for #to_ruby_dsl; tool_name is the resolved
+      #   harness name (e.g. :view_file).
+      def initialize(action, tool_name = nil, condition: nil, handler: nil, display_name: nil)
         @action = action
         @tool_name = tool_name
         @condition = condition
         @handler = handler
+        @display_name = display_name || tool_name
       end
 
       def matches?(tool, args)
@@ -95,7 +101,7 @@ module Antigravity
     # ------------------------------------------------------------------
 
     # Resolve a preset by name (symbol).
-    # @param name [Symbol] :cautious, :default, :turbo, :test, or :auto
+    # @param name [Symbol] :cautious, :console, :default, :turbo, :test, :auto or :riccardo
     # @return [Policy]
     def self.preset(name)
       case name.to_sym
@@ -105,6 +111,7 @@ module Antigravity
       when :turbo    then turbo
       when :test     then test
       when :auto     then auto
+      when :riccardo then riccardo
       else
         raise ArgumentError, "Unknown preset :#{name}. Choose from: #{PRESET_NAMES.map { |n| ":#{n}" }.join(', ')}"
       end
@@ -221,26 +228,17 @@ module Antigravity
     end
 
     def allow(tool_name = nil, file_pattern = nil, **kwargs)
-      tool_name = resolve_tool(tool_name)
-      condition = file_pattern ? path(file_pattern) : kwargs[:when]
-      @rules << Rule.new(:allow, tool_name, condition: condition)
-      self
+      add_rule(:allow, tool_name, file_pattern, kwargs[:when])
     end
 
     # @example deny(:read_file, '.env')
     # @example deny(:run_command, when: cmd('rm'))
     def deny(tool_name = nil, file_pattern = nil, **kwargs)
-      tool_name = resolve_tool(tool_name)
-      condition = file_pattern ? path(file_pattern) : kwargs[:when]
-      @rules << Rule.new(:deny, tool_name, condition: condition)
-      self
+      add_rule(:deny, tool_name, file_pattern, kwargs[:when])
     end
 
     def confirm(tool_name = nil, file_pattern = nil, **kwargs, &block)
-      tool_name = resolve_tool(tool_name)
-      condition = file_pattern ? path(file_pattern) : kwargs[:when]
-      @rules << Rule.new(:confirm, tool_name, condition: condition, handler: block)
-      self
+      add_rule(:confirm, tool_name, file_pattern, kwargs[:when], handler: block)
     end
 
     def allow_all
@@ -249,6 +247,10 @@ module Antigravity
 
     def deny_all
       deny(nil)
+    end
+
+    def confirm_all(&block)
+      confirm(nil, &block)
     end
 
     def on_confirm(&block)
@@ -288,40 +290,53 @@ module Antigravity
 
     # ------------------------------------------------------------------
     # Predicate helpers
+    #
+    # Each helper returns a lambda tagged with #to_dsl so the policy can
+    # be round-tripped through #to_ruby_dsl. Plural aliases (cmds/paths)
+    # read better with long lists.
     # ------------------------------------------------------------------
 
+    # Substring match on the command line.
+    # @example cmd('rm -rf', :sudo)
     def cmd(*patterns)
-      ->(ctx) do
-        args = ctx[:args]
+      patterns = patterns.flatten.map(&:to_s)
+      predicate(patterns.size == 1 ? :cmd : :cmds, patterns) do |ctx|
+        args = ctx[:args] || {}
         cmd_arg = args[:command_line] || args['command_line'] || args[:CommandLine] || args['CommandLine']
-        return false unless cmd_arg
+        next false unless cmd_arg
 
         cmd_arg = cmd_arg.to_s
-        patterns.any? { |p| cmd_arg.include?(p.to_s) }
+        patterns.any? { |p| cmd_arg.include?(p) }
       end
     end
+    alias cmds cmd
 
+    PATH_ARG_KEYS = %w[path Path file File target Target file_path FilePath target_file TargetFile
+                       AbsolutePath absolute_path].freeze
+
+    # Glob match on any path-like argument (full path OR basename).
+    # Globs starting with `~` are expanded to the home directory.
+    # @example path('*.key', '.env*', '~/git/sre/*')
     def path(*globs)
-      ->(ctx) do
-        args = ctx[:args]
-        # Check both snake_case (Ruby convention) and PascalCase (harness convention)
-        path_arg = args[:path] || args['path'] || args[:Path] || args['Path'] ||
-                   args[:file] || args['file'] || args[:File] || args['File'] ||
-                   args[:target] || args['target'] || args[:Target] || args['Target'] ||
-                   args[:file_path] || args['file_path'] || args[:FilePath] || args['FilePath'] ||
-                   args[:target_file] || args['target_file'] || args[:TargetFile] || args['TargetFile']
-        return false unless path_arg
+      globs = globs.flatten.map(&:to_s)
+      expanded = globs.map { |g| g.start_with?('~') ? File.expand_path(g) : g }
+      predicate(globs.size == 1 ? :path : :paths, globs) do |ctx|
+        args = ctx[:args] || {}
+        path_arg = PATH_ARG_KEYS.lazy.map { |k| args[k.to_sym] || args[k] }.find(&:itself)
+        next false unless path_arg
 
         path_arg = path_arg.to_s
-        basename = File.basename(path_arg)
+        full = path_arg.start_with?('~') ? File.expand_path(path_arg) : path_arg
+        basename = File.basename(full)
         # Match against full path OR basename (e.g., '.env' matches '/tmp/foo/.env')
-        globs.any? { |g| File.fnmatch?(g.to_s, path_arg) || File.fnmatch?(g.to_s, basename) }
+        expanded.any? { |g| File.fnmatch?(g, full) || File.fnmatch?(g, basename) }
       end
     end
+    alias paths path
 
     def args_match(**matchers)
-      ->(ctx) do
-        args = ctx[:args]
+      predicate(:args_match, matchers) do |ctx|
+        args = ctx[:args] || {}
         matchers.any? do |k, v|
           val = args[k.to_sym] || args[k.to_s]
           val && v.match?(val.to_s)
@@ -333,28 +348,140 @@ module Antigravity
     # Evaluation engine
     # ------------------------------------------------------------------
 
+    # Evaluate a tool call against the policy.
+    # Tool aliases are resolved on BOTH sides: a rule written as
+    # `allow :read_file` matches calls to :read_file and :view_file alike.
+    # The confirm handler receives the name exactly as it was passed in.
     def evaluate(tool_name, args = {})
-      matching_rules = @rules.select { |r| r.matches?(tool_name, args) }
+      args ||= {}
+      resolved = resolve_tool(tool_name)
+      matching_rules = @rules.select { |r| r.matches?(resolved, args) }
       best_rule = matching_rules.max_by(&:precedence)
 
-      if best_rule
-        if best_rule.action == :confirm
-          handler = best_rule.handler || @confirm_handler
-          if handler
-            ctx = { name: tool_name, args: args }
-            result = handler.call(ctx)
-            { status: result ? :allow : :deny }
-          else
-            { status: :deny }
-          end
-        elsif best_rule.action == :deny
-          { status: :deny, reason: "Denied by policy" }
-        else
-          { status: :allow }
-        end
+      return { status: :deny } unless best_rule # Default to deny if no rules match
+
+      case best_rule.action
+      when :confirm
+        handler = best_rule.handler || @confirm_handler
+        return { status: :deny } unless handler # fail-closed
+
+        result = handler.call({ name: tool_name, args: args })
+        { status: result ? :allow : :deny }
+      when :deny
+        { status: :deny, reason: 'Denied by policy' }
       else
-        { status: :deny } # Default to deny if no rules match
+        { status: :allow }
       end
+    end
+
+    # ------------------------------------------------------------------
+    # 📥 Gemini CLI importer
+    # ------------------------------------------------------------------
+
+    GEMINI_PERMISSION_RE = /\A\s*(?<kind>[a-z_]+)\((?<arg>.*)\)\s*\z/
+
+    # Build a policy from a Gemini CLI config.json `autoApprovedPermissions`
+    # list, e.g. "unsandboxed(gcloud container)", "read_file(/repo)".
+    # Unmatched calls fall through to deny.
+    #
+    # @param file_path [String] path to config.json (`~` expanded)
+    # @param limit [Integer, nil] import only the first N permissions (gradual adoption)
+    # @return [Policy]
+    def self.from_gemini_config(file_path, limit: nil)
+      data = JSON.parse(File.read(File.expand_path(file_path)))
+      perms = Array(data['autoApprovedPermissions'])
+      perms = perms.first(limit) if limit
+      policy = new
+      perms.each { |perm| policy.send(:import_gemini_permission, perm) }
+      policy
+    end
+
+    # ------------------------------------------------------------------
+    # 📤 Ruby DSL exporter
+    # ------------------------------------------------------------------
+
+    # Serialize the policy as human-readable Ruby DSL (loadable via eval).
+    # Custom lambdas / confirm blocks cannot be serialized and are emitted
+    # as comments.
+    # @return [String]
+    def to_ruby_dsl
+      lines = ['# frozen_string_literal: true', '', '# Generated by Antigravity Ruby SDK 🛰️', 'Antigravity.policy do']
+      @rules.each { |rule| lines << "  #{rule_to_dsl(rule)}" }
+      lines << 'end'
+      "#{lines.join("\n")}\n"
+    end
+
+    # Write #to_ruby_dsl to a file (parent dirs created).
+    # @return [String] the absolute path written
+    def save_ruby_dsl(file_path)
+      file_path = File.expand_path(file_path)
+      FileUtils.mkdir_p(File.dirname(file_path))
+      File.write(file_path, to_ruby_dsl)
+      file_path
+    end
+
+    private
+
+    def add_rule(action, tool_name, file_pattern, condition, handler: nil)
+      condition = path(file_pattern) if file_pattern
+      @rules << Rule.new(action, resolve_tool(tool_name), condition: condition, handler: handler,
+                                                          display_name: tool_name&.to_sym)
+      self
+    end
+
+    # Wrap a block as a lambda that remembers how it was built.
+    def predicate(helper, values, &block)
+      lam = lambda { |ctx = nil, **kw| block.call(ctx || kw) }
+      lam.define_singleton_method(:to_dsl) do
+        if values.is_a?(Hash)
+          "#{helper}(#{values.map { |k, v| "#{k}: #{v.inspect}" }.join(', ')})"
+        else
+          "#{helper}(#{values.map { |v| Policy.dsl_literal(v) }.join(', ')})"
+        end
+      end
+      lam
+    end
+
+    def rule_to_dsl(rule)
+      head = rule.display_name ? "#{rule.action} #{rule.display_name.inspect}" : "#{rule.action}_all"
+      cond = rule.condition
+      return "# #{head} # ⚠️ custom block handler not serializable" if rule.handler
+      return head unless cond
+      return "# #{head}, when: <custom lambda> # ⚠️ not serializable" unless cond.respond_to?(:to_dsl)
+
+      head = "#{rule.action} nil" unless rule.display_name
+      "#{head}, when: #{cond.to_dsl}"
+    end
+
+    def import_gemini_permission(perm)
+      m = GEMINI_PERMISSION_RE.match(perm.to_s)
+      return warn("🪵 [Antigravity::Policy] Skipping unrecognized permission: #{perm.inspect}") unless m
+
+      arg = m[:arg].strip
+      case m[:kind]
+      when 'unsandboxed', 'command', 'run_command', 'shell'
+        allow :run_command, when: cmds(arg)
+      when 'read_file', 'view_file'
+        allow :read_file, when: paths(arg, File.join(arg, '*'))
+      when 'write_file', 'edit_file', 'write_to_file'
+        allow :write_file, when: paths(arg, File.join(arg, '*'))
+      when 'mcp', 'tool'
+        allow arg.to_sym
+      else
+        warn("🪵 [Antigravity::Policy] Skipping unsupported permission kind: #{perm.inspect}")
+      end
+    end
+
+    public
+
+    # Render a string literal, shortening $HOME to `~`.
+    def self.dsl_literal(value)
+      str = value.to_s
+      home = Dir.home
+      str = "~#{str[home.size..]}" if str == home || str.start_with?("#{home}/")
+      "'#{str.gsub('\\', '\\\\\\\\').gsub("'", "\\\\'")}'"
     end
   end
 end
+
+require_relative 'policy/riccardo'
