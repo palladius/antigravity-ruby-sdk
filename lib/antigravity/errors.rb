@@ -27,4 +27,8 @@ module Antigravity
 
   # Raised when a policy denies a tool call at runtime
   class PolicyDeniedError < Error; end
+
+  # Raised when localharness reports a fatal SYSTEM step error (e.g. HTTP 400/401/403
+  # from the model provider) instead of letting the turn hang until timeout (GHI #34).
+  class HarnessStepError < ProtocolError; end
 end

@@ -293,6 +293,38 @@ RSpec.describe Antigravity::Conversation do
   # ---------------------------------------------------------------------------
   # Turn counter
   # ---------------------------------------------------------------------------
+  describe 'GHI #34: userInput wire format' do
+    it 'sends the prompt as UserInput.parts[].text (a bare string is silently dropped by localharness)' do
+      conv, ws = build_conversation([step_text('pong', state: 'DONE'), fully_idle])
+
+      conv.chat('Say just: pong')
+
+      expect(ws.sent_messages.last).to eq({ userInput: { parts: [{ text: 'Say just: pong' }] } })
+    end
+  end
+
+  describe 'GHI #34: system step errors are surfaced, not swallowed' do
+    def system_error(message, http_code: nil)
+      step = { stepIndex: 1, source: 'SOURCE_SYSTEM', target: 'TARGET_USER', state: 'STATE_ERROR', errorMessage: message }
+      step[:error] = { httpCode: http_code } if http_code
+      { stepUpdate: step }
+    end
+
+    it 'raises HarnessStepError on auth-like system errors (400/401/403), like the Python SDK' do
+      conv, = build_conversation([system_error('API key not valid', http_code: 400), fully_idle])
+
+      expect { conv.chat('hi') }.to raise_error(Antigravity::HarnessStepError, /API key not valid/)
+    end
+
+    it 'warns on retryable system errors (e.g. 503 high demand) and keeps listening' do
+      conv, = build_conversation([system_error('Error 503 high demand', http_code: 503), step_text('pong', state: 'DONE'), fully_idle])
+
+      response = nil
+      expect { response = conv.chat('hi') }.to output(/503 high demand/).to_stderr
+      expect(response.content).to eq('pong')
+    end
+  end
+
   describe 'turn_count' do
     it 'increments on each chat call' do
       messages = [

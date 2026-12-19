@@ -64,9 +64,11 @@ module Antigravity
       # from being consumed by collect_response.
       drain_stale_messages
 
-      # Send user input (protobuf InputEvent with user_input string field)
+      # Send user input. InputEvent.user_input is a UserInput message with repeated
+      # parts (text | media | slash_command): a bare string is silently dropped by
+      # localharness and the turn hangs until timeout (GHI #34).
       input_event = {
-        userInput: prompt
+        userInput: { parts: [{ text: prompt.to_s }] }
       }
       @ws.send_json(input_event)
 
@@ -123,6 +125,7 @@ module Antigravity
           seen_any_step = true
           step_record = parse_step(step)
           steps << step_record
+          handle_system_error!(step)
 
           # Text delta — stream it (only from model aimed at user, not tool descriptions or error steps)
           is_model_step = step[:source].to_s =~ /MODEL|model|3/
@@ -358,6 +361,22 @@ module Antigravity
         params = words[1].to_s[0..60]
         name.empty? ? ['', ''] : [name, params]
       end
+    end
+
+    FATAL_HTTP_CODES = [400, 401, 403].freeze
+
+    # GHI #34: platform-level errors (source=SYSTEM, state=ERROR) used to be swallowed,
+    # so a bad key or an overloaded model looked like a 40 s "WebSocket read timeout".
+    # Same policy as the official Python SDK: auth-like codes raise, the rest warn loudly
+    # (the harness may retry, e.g. HTTP 503 "high demand").
+    def handle_system_error!(step)
+      return unless step[:source].to_s.match?(/SYSTEM/i) && step[:state].to_s.match?(/ERROR/i)
+
+      http_code = (step.dig(:error, :httpCode) || step.dig(:error, :http_code)).to_i
+      message = step[:errorMessage].to_s.empty? ? 'System error occurred.' : step[:errorMessage]
+      raise HarnessStepError, "🔌 localharness system error (HTTP #{http_code}): #{message}" if FATAL_HTTP_CODES.include?(http_code)
+
+      $stderr.puts "⚠️  [Antigravity] localharness system step error (HTTP #{http_code}): #{message}"
     end
 
     def parse_step(step)

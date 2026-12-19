@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-19 🔌 Talk to today's localharness again (GHI #34)
+### Fixes
+* 🐛 **`Agent#ask` no longer hangs until `WebSocket read timeout`**: the prompt is now sent as `{userInput: {parts: [{text: ...}]}}` (`InputEvent.user_input` is a `UserInput` message in the harness proto). The old bare-string payload was silently dropped by localharness (verified on PyPI `google-antigravity` 0.1.21 and 0.1.24).
+* 🔌 **SYSTEM step errors are surfaced, not swallowed**: HTTP 400/401/403 raise the new `Antigravity::HarnessStepError` (subclass of `ProtocolError`); retryable ones (e.g. 503 "high demand") print a ⚠️ warning on stderr while the harness retries. Same policy as the official Python SDK.
+
 ## [0.8.3] - 2026-10-08 🎈 Jevity: JEV-powered levity for your Ruby Antigravity agents
 ### Changes
 * 🏷️ **Naming settled**: the project is **Jevity** (JEV + *levity*, the opposite of gravity), the command stays **`rujev`** (Ru-by + Jev). Banner: "🛰️ Jevity — JEV-powered levity for your Ruby Antigravity agents", with a second line explaining `rujev`. README / USER_GUIDE / SKILL / demo tape updated; the model introduces itself as Jevity.
