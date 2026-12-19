@@ -17,7 +17,9 @@ All notable changes to this project will be documented in this file.
 * 📊 `usageUpdate.total` is cumulative: `total_usage` is replaced (was summed on every update, inflating totals), `response.usage` is the per-turn delta.
 * 🎯 Only the main trajectory's `FULLY_IDLE` ends a turn (subagent idles were ending it early); built-in tool steps are counted once per step, not once per update.
 * 🛡️ `Policy` aliases harness names (`create_file`, `edit_file`, `list_directory`, `search_directory`, `find_file`); `path()` strips `file://` and knows `DirectoryPath`/`output_path`/...
+* 🔌 Connection parity with the Python SDK: buffered WS frames are no longer stalled before IO.select (likely root cause of GHI #18/#24), WS connect retries with backoff (localhost → 127.0.0.1), harness stderr is drained in a thread (200-line tail added to errors, no more 64 KB pipe deadlock), the per-session storage tmpdir is cleaned up, and ClientInfo os/osVersion match Python (linux|darwin, uname release).
 ### Tests
+* 🍯 Live `.aiignore` check on the honeypot workspace (GHI #10); `local_connection_integration_spec` P0.2c no longer hangs (stdin closed).
 * 🛰️ Opt-in live spec `spec/antigravity/protocol_live_spec.rb` (`--tag integration`, `gemini-3.5-flash`): custom tool runs exactly once; built-in write denied by Policy.
 
 ## [0.8.5] - 2026-12-19 🛡️ Policy suite green again

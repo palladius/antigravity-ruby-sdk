@@ -38,7 +38,7 @@ RSpec.describe Antigravity::Connection::LocalConnection, :integration do
 
   it 'P0.2c: binary prints SDK guard message when run directly' do
     binary = Antigravity::Connection::LocalConnection.find_binary!
-    output = `#{binary} 2>&1`
+    output = `#{binary} 2>&1 < /dev/null` # closed stdin: harness exits instead of waiting for InputConfig
     expect(output).to include('This binary should be run by the SDK')
   end
 
