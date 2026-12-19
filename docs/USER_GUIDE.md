@@ -230,6 +230,24 @@ policy.evaluate(:view_file, { path: 'docs/a.md' }) # => { status: :allow }
 * `Policy.from_gemini_config('~/.gemini/config/config.json', limit: nil)` imports Gemini CLI `autoApprovedPermissions` (`unsandboxed(...)`, `read_file(...)`, `write_file(...)`, `mcp(...)`).
 * `policy.to_ruby_dsl` / `policy.save_ruby_dsl('out/policy.rb')` export a policy as loadable Ruby DSL (custom lambdas are emitted as comments).
 
+## Tool gating & wire protocol (parity with Python SDK 0.1.24)
+
+* **Every tool call is gated**, harness built-ins included: when any `before_tool_call` hook or `policy:` exists, the agent enables the `LIFECYCLE_HOOK_PRE_TOOL` lifecycle hook and answers each `callHookRequest` with `preToolResult` ALLOW/DENY. Built-ins arrive with their harness names (`create_file`, `edit_file`, `view_file`, `list_directory`, `search_directory`, `find_file`, `run_command`, `search_web`, `read_url_content`) and raw args (`{TargetFile:, CodeContent:}`; paths may be `file://` URIs). `Policy` aliases and `path()` understand both.
+
+```ruby
+agent = Antigravity::Agent.new(workspace: '.', policy: :default)
+agent.before_tool_call { |name, args| name == 'create_file' && args[:TargetFile].to_s.end_with?('.env') ? { status: :deny, reason: 'secrets' } : :allow }
+agent.hooks.on(:tool_blocked) { |ev| warn "❌ #{ev[:tool]}: #{ev[:reason]}" }
+```
+
+* `Agent.new(harness_side_tools: { writeToFile: false, fileEdit: false, runCommand: true })` merges over the defaults (`listDir viewFile grepSearch find writeToFile fileEdit readUrlContent searchWeb`).
+* Custom tools run **once**, on the top-level `toolCall` event (the repeated `stepUpdate.customTool` records are display-only). Failures, denials and exceptions go back as `toolResponse.errorMessage`, so a turn never hangs on a missing response.
+* `toolConfirmationRequest` → `toolConfirmation` (accepted unless a `before_tool_call` hook denies it); `questionsRequest` → `questionResponse{cancelled: true}`; `policyDecisionRequest` → `NO_MATCH`; other hook types → `emptyResult`.
+* Harness config always sends `agentBehavior: AGENT_BEHAVIOR_AUTONOMOUS` and `models[].types: [MODEL_TYPE_TEXT]`; inline skills go through `skillsConfig.skills[].skill`.
+* `usageUpdate.total` is cumulative: `conversation.total_usage` is the session total and `response.usage` is the per-turn delta.
+* `Antigravity.tool(:weather) { |city:, unit: 'C'| ... }` infers its JSON Schema from the block keywords; `params: { n: :int }` shorthand and Ruby type names (`:float`, `:bool`, `:hash`) are mapped to JSON Schema.
+* Live check: `bundle exec rspec --tag integration spec/antigravity/protocol_live_spec.rb` (localharness + `GEMINI_API_KEY`, model `ANTIGRAVITY_LIVE_MODEL`, default `gemini-3.5-flash`).
+
 ## Configuration
 
 ### Environment Variables

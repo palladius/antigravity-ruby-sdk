@@ -132,6 +132,44 @@ RSpec.describe Antigravity::Agent do
       expect(instructions).to include('current workspace directory')
     end
 
+    it "sends agentBehavior AUTONOMOUS and models[].types TEXT (Python SDK parity)" do
+      cfg = described_class.new(auto_logger: false).send(:build_harness_config)[:config]
+      expect(cfg[:agentBehavior]).to eq('AGENT_BEHAVIOR_AUTONOMOUS')
+      expect(cfg[:models].first[:types]).to eq(['MODEL_TYPE_TEXT'])
+    end
+
+    it "enables the PRE_TOOL lifecycle hook only when a before_tool_call hook/policy exists" do
+      plain = described_class.new(auto_logger: false).send(:build_harness_config)[:config]
+      expect(plain).not_to have_key(:enabledHooks)
+      guarded = described_class.new(auto_logger: false, policy: :default).send(:build_harness_config)[:config]
+      expect(guarded[:enabledHooks]).to eq(['LIFECYCLE_HOOK_PRE_TOOL'])
+    end
+
+    it "merges harness_side_tools: overrides over the defaults" do
+      a = described_class.new(auto_logger: false, harness_side_tools: { writeToFile: false, fileEdit: { enabled: false }, runCommand: true })
+      tools = a.send(:build_harness_config)[:config][:harnessSideTools]
+      expect(tools[:writeToFile]).to eq({ enabled: false })
+      expect(tools[:fileEdit]).to eq({ enabled: false })
+      expect(tools[:runCommand]).to eq({ enabled: true })
+      expect(tools[:viewFile]).to eq({ enabled: true })
+    end
+
+    it "sends inline skills via skillsConfig (they used to be dropped)" do
+      a = described_class.new(auto_logger: false)
+      a.add_inline_skill(name: "inline", description: "test", instructions: "do it")
+      cfg = a.send(:build_harness_config)[:config]
+      expect(cfg[:skillsConfig]).to eq({ enabled: true, skills: [{ skill: { name: "inline", description: "test", content: "do it" } }] })
+    end
+
+    it "mixes path + inline skills as skillsConfig sources (skillsPaths alone can't carry inline ones)" do
+      a = described_class.new(skills: [File.join(fixtures, "single-skill")], auto_logger: false)
+      a.add_inline_skill(name: "inline", description: "test", instructions: "do it")
+      cfg = a.send(:build_harness_config)[:config]
+      expect(cfg).not_to have_key(:skillsPaths)
+      expect(cfg[:skillsConfig][:skills].first[:directoryPath]).to end_with("single-skill")
+      expect(cfg[:skillsConfig][:skills].last[:skill][:name]).to eq("inline")
+    end
+
     it "includes tool hints when workspace is set" do
       a = described_class.new(workspace: '/tmp/test-workspace', auto_logger: false)
       config = a.send(:build_harness_config)

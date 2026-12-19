@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-19 🔌 Wire-protocol parity with the Python SDK 0.1.24 (gates for every tool)
+### Features
+* 🛡️ **Harness built-ins are now gated** by `before_tool_call` / `policy:` through the `LIFECYCLE_HOOK_PRE_TOOL` lifecycle hook (`callHookRequest` → `preToolResult` ALLOW/DENY). Before, `writeToFile`/`fileEdit`/... bypassed every Ruby policy. Verified live (`create_file` denied, file not written).
+* 🧰 `Agent.new(harness_side_tools: { writeToFile: false, ... })` merged over the defaults.
+* 🧩 Inline skills are sent via `skillsConfig.skills[].skill` (they were silently dropped).
+* 🪄 `Antigravity.tool(:x) { |city:| }` infers its JSON Schema from block keywords (the documented one-liner declared no params, so the model called it with `{}`); `params: { n: :int }` shorthand; `:float`/`:bool`/`:hash`/`:array` map to valid JSON Schema.
+### Fixes
+* 🐛 **Custom tools ran ~5× per model call**: they were executed on every display-only `stepUpdate.customTool` record as well as on the real `toolCall`. Now only `toolCall` runs them, deduped by id.
+* 🐛 Tool failures/denials/exceptions are reported as `toolResponse.errorMessage`; non-`ToolNotFoundError` exceptions used to send no response at all (turn hung).
+* 🐛 `toolConfirmationRequest`, `questionsRequest`, `policyDecisionRequest` and unknown hook requests are answered (they used to hang the turn); config sends `agentBehavior: AGENT_BEHAVIOR_AUTONOMOUS` + `models[].types: [MODEL_TYPE_TEXT]` like Python.
+* 📊 `usageUpdate.total` is cumulative: `total_usage` is replaced (was summed on every update, inflating totals), `response.usage` is the per-turn delta.
+* 🎯 Only the main trajectory's `FULLY_IDLE` ends a turn (subagent idles were ending it early); built-in tool steps are counted once per step, not once per update.
+* 🛡️ `Policy` aliases harness names (`create_file`, `edit_file`, `list_directory`, `search_directory`, `find_file`); `path()` strips `file://` and knows `DirectoryPath`/`output_path`/...
+### Tests
+* 🛰️ Opt-in live spec `spec/antigravity/protocol_live_spec.rb` (`--tag integration`, `gemini-3.5-flash`): custom tool runs exactly once; built-in write denied by Policy.
+
 ## [0.8.5] - 2026-12-19 🛡️ Policy suite green again
 ### Fixes
 * 🐛 **Tool aliases now resolve in `Policy#evaluate` too** (root cause of 8 policy/dsl spec failures): rules were stored under the harness name (`allow :read_file` → `:view_file`) but `evaluate(:read_file)` compared the raw name, so aliased rules never matched and fell through to `allow_all`/deny. Confirm handlers still receive the name as passed.

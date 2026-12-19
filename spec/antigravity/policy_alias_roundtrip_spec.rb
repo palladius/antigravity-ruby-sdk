@@ -11,6 +11,20 @@ RSpec.describe Antigravity::Policy, 'aliases & DSL round-trip' do
     expect(pol2.evaluate(:read_file)[:status]).to eq(:allow)
   end
 
+  it 'maps harness PRE_TOOL names (create_file, edit_file, list_directory, ...) onto rules' do
+    pol = described_class.define do
+      allow_all
+      deny :write_file, when: path('/etc/*')
+      deny :edit, when: path('*.lock')
+      deny :list_dir
+    end
+    expect(pol.evaluate('create_file', { TargetFile: 'file:///etc/hosts' })[:status]).to eq(:deny)
+    expect(pol.evaluate('edit_file', { TargetFile: '/w/Gemfile.lock' })[:status]).to eq(:deny)
+    expect(pol.evaluate('replace_file_content', { TargetFile: '/w/Gemfile.lock' })[:status]).to eq(:deny)
+    expect(pol.evaluate('list_directory', { DirectoryPath: '/w' })[:status]).to eq(:deny)
+    expect(pol.evaluate('create_file', { TargetFile: 'file:///w/ok.rb' })[:status]).to eq(:allow)
+  end
+
   it 'passes the original tool name to confirm handlers' do
     seen = nil
     pol = described_class.define { confirm(:create_file) { |ctx| seen = ctx[:name] } }

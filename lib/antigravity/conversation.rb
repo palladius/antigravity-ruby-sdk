@@ -2,6 +2,7 @@
 
 require 'json'
 require 'securerandom'
+require 'set'
 
 module Antigravity
   # Manages a multi-turn conversation with the harness over WebSocket.
@@ -23,6 +24,9 @@ module Antigravity
       @total_usage = empty_usage
       @last_turn_usage = nil
       @initialized = false
+      @handled_tool_calls = {}      # toolCall.id => true (dedupe, drift #1)
+      @pre_tool_decisions = {}      # callId => run_pre_tool result (decided via PRE_TOOL hook)
+      @answered_steps = {}          # [trajectoryId, stepIndex] => true (confirmations/questions)
     end
 
     # Initialize the conversation session with the harness.
@@ -58,6 +62,7 @@ module Antigravity
 
       @turn_count += 1
       @last_turn_usage = empty_usage
+      @usage_at_turn_start = @total_usage.dup
 
       # GHI #18: Drain any stale messages from the WebSocket buffer before sending
       # a new prompt. This prevents leftover FULLY_IDLE from previous turns or init
@@ -116,6 +121,8 @@ module Antigravity
       finished = false
       finished_at = nil
       seen_any_step = false          # GHI #18: track if we've seen real work from this turn
+      builtin_steps = Set.new
+      builtin_emitted = Set.new
       turn_started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
       @ws.each_message(timeout: timeout) do |msg|
@@ -152,33 +159,28 @@ module Antigravity
             block&.call(thinking_chunk)
           end
 
-          # Custom tool action
-          if step[:customTool]
-            tool_calls_count += 1
-            handle_custom_tool(step)
-          end
+          # Interactive requests (STATE_WAITING_FOR_USER): answer or the turn hangs.
+          handle_tool_confirmation(step) if step[:toolConfirmationRequest]
+          handle_questions_request(step) if step[:questionsRequest]
 
-          # Harness built-in tool actions count + hook
-          if step_record[:target] == :environment && step_record[:source] == :model
-            unless step[:customTool]
-              tool_calls_count += 1
+          # NOTE: step[:customTool] is a display-only record repeated on every
+          # ACTIVE/DONE update; custom tools run ONLY on the top-level toolCall
+          # event (like the Python SDK). Executing here ran them ~5x (drift #1).
 
-              tool_text = (step[:textDelta] || step[:text] || '').strip
+          # Harness built-in tool actions: the same step is re-sent on every
+          # ACTIVE/DONE update, so count it once per (trajectory, step) and emit
+          # the :tool_call event once, as soon as its description is known.
+          if step_record[:target] == :environment && step_record[:source] == :model && !step[:customTool]
+            builtin_key = [step[:trajectoryId], step[:stepIndex]]
+            tool_calls_count += 1 if builtin_steps.add?(builtin_key)
 
-              # Smart tool name extraction from textDelta content
-              # Examples: "Web search for prime counts" -> WebSearch("prime counts")
-              #           "Read /etc/hosts" -> Read("/etc/hosts")
-              #           "Running `ls -la`" -> RunCommand("ls -la")
-              tool_name, tool_params = parse_builtin_tool_text(tool_text)
-
-              # Skip empty/meaningless tool steps
-              unless tool_name.empty?
-                @hooks&.emit(:tool_call, {
-                  tool_name: tool_name,
-                  params: { action: tool_params },
-                  builtin: true
-                })
-              end
+            # Smart tool name extraction from textDelta content
+            # Examples: "Web search for prime counts" -> WebSearch("prime counts")
+            #           "Read /etc/hosts" -> Read("/etc/hosts")
+            #           "Running `ls -la`" -> RunCommand("ls -la")
+            tool_name, tool_params = parse_builtin_tool_text((step[:textDelta] || step[:text] || '').strip)
+            if !tool_name.empty? && builtin_emitted.add?(builtin_key)
+              @hooks&.emit(:tool_call, { tool_name: tool_name, params: { action: tool_params }, builtin: true })
             end
           end
 
@@ -192,10 +194,13 @@ module Antigravity
 
         # Top-level tool call (custom tools are sent as separate messages, not in stepUpdate)
         if (tool_call = msg[:toolCall])
-          tool_calls_count += 1
           seen_any_step = true
-          handle_tool_call(tool_call)
+          tool_calls_count += 1 if handle_tool_call(tool_call)
         end
+
+        # Lifecycle hooks (PRE_TOOL gates harness built-ins) and policy decisions.
+        handle_call_hook_request(msg[:callHookRequest]) if msg[:callHookRequest]
+        handle_policy_decision_request(msg[:policyDecisionRequest]) if msg[:policyDecisionRequest]
 
         # Usage update — do NOT set seen_any_step here!
         # usageUpdate can leak from the previous turn and trick the GHI #18
@@ -209,7 +214,10 @@ module Antigravity
         # (NOT usageUpdate — it leaks across turns) from this turn, OR if enough time has elapsed
         # (2s) that this can't be a stale leftover. A stale FULLY_IDLE from a previous turn sitting
         # in the WebSocket buffer was causing collect_response to return immediately with 0B text.
-        if (traj = msg[:trajectoryStateUpdate])
+        # Only the MAIN trajectory (== cascadeId) ends the turn: subagents go idle too (drift #8).
+        traj = msg[:trajectoryStateUpdate]
+        traj = nil if traj && traj[:trajectoryId] && @conversation_id && traj[:trajectoryId] != @conversation_id
+        if traj
           if traj[:state].to_s =~ /FULLY_IDLE|CANCELLED/
             if seen_any_step
               finished = true
@@ -250,77 +258,148 @@ module Antigravity
       )
     end
 
-    def handle_custom_tool(step)
-      tool_data = step[:customTool]
-      tool_call = tool_data[:toolCall] || tool_data
-      handle_tool_call(tool_call)
-    end
-
-    # Handle a top-level toolCall message from the harness
-    # Format: {id: "...", name: "tool_name", argumentsJson: "{...}"}
+    # Handle a top-level toolCall message from the harness (the ONLY place
+    # custom tools run). Format: {id:, name:, argumentsJson: "{...}"}.
+    # Always answers with exactly one toolResponse: responseJson on success,
+    # errorMessage on deny / unknown tool / exception (Python SDK parity).
+    # @return [Boolean] false if this call id was already handled
     def handle_tool_call(tool_call)
       tool_id = tool_call[:id]
+      return false if tool_id && @handled_tool_calls[tool_id]
+
+      @handled_tool_calls[tool_id] = true if tool_id
       tool_name = tool_call[:name]
-
-      # Parse arguments from JSON string
-      args_json = tool_call[:argumentsJson] || tool_call[:arguments_json]
-      args = if args_json.is_a?(String) && !args_json.empty?
-               JSON.parse(args_json, symbolize_names: true)
-             elsif tool_call[:arguments].is_a?(Hash)
-               tool_call[:arguments]
-             else
-               {}
-             end
-
-      # Symbolize keys for Ruby kwargs
-      kwargs = args.transform_keys(&:to_sym)
-
-      # Emit tool_call hook BEFORE execution
+      args = parse_arguments(tool_call)
       @hooks&.emit(:tool_call, { tool_name: tool_name, params: args, tool_id: tool_id })
 
       started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      policy_check = @hooks ? @hooks.run_pre_tool(tool_name, args) : { allowed: true }
+      elapsed = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at }
+      response = { id: tool_id }
 
-      if !policy_check[:allowed]
-        reason = policy_check[:reason]
-        # Same format as client.rb sidecar emission
-        @hooks&.emit(:tool_blocked, { tool: tool_name, reason: reason })
-        result = "❌ TOOL BLOCKED: #{reason}"
-        duration = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at
-        
-        # We run the post_tool hook here as well to satisfy AgentLogger's pairing
-        result = @hooks ? @hooks.run_post_tool(tool_name, args, result) : result
-        @hooks&.emit(:tool_result, { tool_name: tool_name, result: result.to_s, duration: duration, tool_id: tool_id })
-      else
-        begin
-          raw_result = @tool_runner.execute(tool_name, **kwargs)
-          
-          # Run post_tool filters/maskers
+      begin
+        # Already decided by the PRE_TOOL lifecycle hook? Don't ask twice.
+        policy_check = @pre_tool_decisions.delete(tool_id) || run_pre_tool(tool_name, args)
+
+        if policy_check[:allowed]
+          raw_result = @tool_runner.execute(tool_name, **args.transform_keys(&:to_sym))
           result = @hooks ? @hooks.run_post_tool(tool_name, args, raw_result) : raw_result
-          
-          duration = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at
-
-          # Emit tool_result hook AFTER execution
-          @hooks&.emit(:tool_result, { tool_name: tool_name, result: result.to_s, duration: duration, tool_id: tool_id })
-        rescue ToolNotFoundError => e
-          duration = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at
-          result = { error: e.message }
-
-          # Emit tool_error hook on failure
-          @hooks&.emit(:tool_error, { tool_name: tool_name, error: e.message, duration: duration, tool_id: tool_id })
+          @hooks&.emit(:tool_result, { tool_name: tool_name, result: result.to_s, duration: elapsed.call, tool_id: tool_id })
+          if result.is_a?(Hash) && result.keys.map(&:to_sym) == [:error]
+            response[:errorMessage] = result.values.first.to_s
+          else
+            response[:responseJson] = JSON.generate(result.is_a?(Hash) ? result : { result: result.to_s })
+          end
+        else
+          reason = policy_check[:reason]
+          @hooks&.emit(:tool_blocked, { tool: tool_name, reason: reason })
+          blocked = "❌ TOOL BLOCKED: #{reason}"
+          # post_tool + tool_result keep AgentLogger's call/result pairing
+          blocked = @hooks.run_post_tool(tool_name, args, blocked) if @hooks
+          @hooks&.emit(:tool_result, { tool_name: tool_name, result: blocked.to_s, duration: elapsed.call, tool_id: tool_id })
+          response[:errorMessage] = blocked.to_s
         end
+      rescue StandardError => e
+        @hooks&.emit(:tool_error, { tool_name: tool_name, error: e.message, duration: elapsed.call, tool_id: tool_id })
+        response[:errorMessage] = e.is_a?(ToolNotFoundError) ? e.message : "#{e.class}: #{e.message}"
       end
 
-      # Send tool response back (protobuf InputEvent.tool_response format)
-      # The harness expects responseJson to be a JSON object (Python SDK wraps in {"result": ...})
-      result_dict = result.is_a?(Hash) ? result : { result: result.to_s }
-      tool_response = {
-        toolResponse: {
-          id: tool_id,
-          responseJson: JSON.generate(result_dict)
-        }
-      }
-      @ws.send_json(tool_response)
+      @ws.send_json({ toolResponse: response })
+      true
+    end
+
+    def parse_arguments(call)
+      args_json = call[:argumentsJson] || call[:arguments_json]
+      args = if args_json.is_a?(String) && !args_json.empty?
+               JSON.parse(args_json, symbolize_names: true)
+             elsif call[:arguments].is_a?(Hash) && !call[:arguments].key?(:fields)
+               call[:arguments]
+             else
+               {}
+             end
+      args.is_a?(Hash) ? args.transform_keys(&:to_sym) : {}
+    rescue JSON::ParserError
+      {}
+    end
+
+    def run_pre_tool(tool_name, args)
+      @hooks ? @hooks.run_pre_tool(tool_name, args) : { allowed: true }
+    end
+
+    # ------------------------------------------------------------------
+    # Lifecycle hooks: OutputEvent.callHookRequest -> InputEvent.callHookResponse
+    # ------------------------------------------------------------------
+
+    # PRE_TOOL runs the before_tool_call hooks (and thus Policy) for EVERY
+    # tool, harness built-ins included. Other hook types get emptyResult so
+    # the harness never waits on us.
+    def handle_call_hook_request(req)
+      resp = { requestId: req[:requestId] }
+      if (pta = req[:preToolArgs])
+        tool_name = pta[:toolName].to_s
+        begin
+          decision = run_pre_tool(tool_name, parse_arguments(pta))
+          @pre_tool_decisions[pta[:callId]] = decision if pta[:callId] && !pta[:callId].to_s.empty?
+          resp[:preToolResult] = if decision[:allowed]
+                                   { decision: 'ALLOW' }
+                                 else
+                                   @hooks&.emit(:tool_blocked, { tool: tool_name, reason: decision[:reason], builtin: true })
+                                   { decision: 'DENY', reason: decision[:reason].to_s }
+                                 end
+        rescue StandardError => e
+          resp[:errorMessage] = "before_tool_call hook raised #{e.class}: #{e.message}"
+        end
+      else
+        resp[:emptyResult] = {}
+      end
+      @ws.send_json({ callHookResponse: resp })
+    end
+
+    # Harness asks for confirmation (STATE_WAITING_FOR_USER). Accept unless a
+    # before_tool_call hook denies the pending action. Answer once per step.
+    def handle_tool_confirmation(step)
+      key = [step[:trajectoryId], step[:stepIndex]]
+      return if @answered_steps[key]
+
+      @answered_steps[key] = true
+      tool_name, args = step_action(step)
+      accepted = begin
+        run_pre_tool(tool_name, args)[:allowed]
+      rescue StandardError
+        false # fail-closed
+      end
+      @ws.send_json({ toolConfirmation: { trajectoryId: step[:trajectoryId], stepIndex: step[:stepIndex], accepted: accepted } })
+    end
+
+    # ask_question from the model: no UI here, so cancel (Python default).
+    def handle_questions_request(step)
+      key = [step[:trajectoryId], step[:stepIndex]]
+      return if @answered_steps[key]
+
+      @answered_steps[key] = true
+      @ws.send_json({ questionResponse: { trajectoryId: step[:trajectoryId], stepIndex: step[:stepIndex], cancelled: true } })
+    end
+
+    # We never send policyConfig, so no harness-side rule can match.
+    def handle_policy_decision_request(req)
+      @ws.send_json({ policyDecisionResponse: { requestId: req[:requestId], outcome: 'POLICY_EVALUATION_OUTCOME_NO_MATCH' } })
+    end
+
+    # StepUpdate action payload fields (JSON camelCase) -> SDK tool name.
+    STEP_ACTION_FIELDS = {
+      createFile: 'create_file', editFile: 'edit_file', findFile: 'find_file',
+      listDirectory: 'list_directory', runCommand: 'run_command', searchDirectory: 'search_directory',
+      viewFile: 'view_file', invokeSubagent: 'invoke_subagent', runWorkflow: 'run_workflow',
+      generateImage: 'generate_image', searchWeb: 'search_web', readUrlContent: 'read_url_content',
+      finish: 'finish', skillLookup: 'skill_lookup'
+    }.freeze
+
+    def step_action(step)
+      if (ct = step[:customTool]) && (tc = ct[:toolCall] || ct)
+        return [tc[:name].to_s, parse_arguments(tc)]
+      end
+
+      field, name = STEP_ACTION_FIELDS.find { |f, _| step[f].is_a?(Hash) }
+      field ? [name, step[field].transform_keys(&:to_sym)] : ['unknown', {}]
     end
 
     # Parse textDelta from builtin tool steps to extract a meaningful name + params.
@@ -422,19 +501,19 @@ module Antigravity
       end
     end
 
+    # usageUpdate.total is CUMULATIVE for the session (Python replaces, never
+    # adds: drift #7). last_turn_usage = total - total at turn start.
     def update_usage(usage)
-      # The harness sends: { total: { promptTokenCount: "3855", ... }, agents: [...] }
-      # Fall back to cumulativeUsage (legacy) or flat usage hash
       meta = usage[:total] || usage[:cumulativeUsage] || usage
-      @last_turn_usage = {
+      @total_usage = {
         prompt_token_count: meta[:promptTokenCount].to_i,
         candidates_token_count: meta[:candidatesTokenCount].to_i,
         thoughts_token_count: meta[:thoughtsTokenCount].to_i,
         total_token_count: meta[:totalTokenCount].to_i,
         cached_content_token_count: meta[:cachedContentTokenCount].to_i
       }
-      # Accumulate into total
-      @last_turn_usage.each { |k, v| @total_usage[k] += v }
+      base = @usage_at_turn_start || empty_usage
+      @last_turn_usage = @total_usage.to_h { |k, v| [k, [v - base[k].to_i, 0].max] }
     end
 
     def empty_usage

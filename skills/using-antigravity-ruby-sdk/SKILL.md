@@ -171,6 +171,13 @@ agent = Antigravity::Agent.new
 agent.before_prompt { |msg| puts "💬 Prompting: #{msg}" }
 agent.after_response { |res| puts "🤖 Response received (#{res.usage[:total_token_count]} tokens)" }
 agent.before_tool_call { |name, args| puts "🛠️ Executing tool #{name} with #{args.inspect}" }
+# before_tool_call (and policy:) also gate harness built-ins via the PRE_TOOL lifecycle hook:
+# name is the harness tool name ('create_file', 'edit_file', 'run_command', 'view_file', ...), args are raw.
+# Return :allow, :deny or { status: :deny, reason: '...' }. Denials reach the model as errors.
+agent.hooks.on(:tool_blocked) { |ev| warn "❌ #{ev[:tool]}: #{ev[:reason]}" }
+
+# Opt out of built-ins (merged over defaults):
+Antigravity::Agent.new(harness_side_tools: { writeToFile: false, fileEdit: false })
 ```
 
 ---

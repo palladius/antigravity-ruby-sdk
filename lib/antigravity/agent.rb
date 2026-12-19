@@ -9,10 +9,12 @@ module Antigravity
 
     def initialize(model: nil, system_instruction: nil, tools: [],
                    skills: [], policies: [], policy: nil, workspace: nil,
-                   auto_logger: true, log_file: nil, auto_connect: true, &block)
+                   auto_logger: true, log_file: nil, auto_connect: true,
+                   harness_side_tools: {}, &block)
       @model = model || Antigravity.config.default_model
       @api_key = Antigravity.config.api_key
       @system_instruction = system_instruction
+      @harness_side_tools = harness_side_tools || {}
       @workspace = resolve_workspace(workspace)
       @tools = tools.dup
       @skills = []
@@ -325,13 +327,20 @@ module Antigravity
           models: [
             {
               name: @model,
+              types: ['MODEL_TYPE_TEXT'],
               geminiApiEndpoint: {
                 apiKey: api_key
               }
             }
-          ]
+          ],
+          # Python SDK default: never stop to ask the (absent) user.
+          agentBehavior: 'AGENT_BEHAVIOR_AUTONOMOUS'
         }
       }
+
+      # Route EVERY tool call (harness built-ins too) through before_tool_call /
+      # Policy via the PRE_TOOL lifecycle hook (answered in Conversation).
+      config[:config][:enabledHooks] = ['LIFECYCLE_HOOK_PRE_TOOL'] unless @hooks.pre_tool_hooks.empty?
 
       # Add workspaces if specified
       if @workspace
@@ -375,28 +384,46 @@ module Antigravity
         config[:config][:tools] = @tool_runner.to_harness_tools
       end
 
-      # Enable harness-side built-in tools by default (list_dir, view_file, grep_search, etc.)
-      config[:config][:harnessSideTools] = {
-        listDir: { enabled: true },
-        viewFile: { enabled: true },
-        grepSearch: { enabled: true },
-        find: { enabled: true },
-        writeToFile: { enabled: true },
-        fileEdit: { enabled: true },
-        readUrlContent: { enabled: true },
-        searchWeb: { enabled: true }
-      }
+      # Harness-side built-in tools (list_dir, view_file, grep_search, ...), enabled
+      # by default; `harness_side_tools: { writeToFile: false }` overrides.
+      config[:config][:harnessSideTools] = DEFAULT_HARNESS_SIDE_TOOLS.merge(
+        @harness_side_tools.to_h { |k, v| [k.to_sym, v.is_a?(Hash) ? v : { enabled: v ? true : false }] }
+      )
 
-      # Wire skills paths for harness (proto field: skills_paths)
-      unless @skills.empty?
-        skill_paths = @skills.select(&:path).map(&:path)
-        config[:config][:skillsPaths] = skill_paths unless skill_paths.empty?
-      end
+      add_skills_config(config[:config])
 
       # App data dir
       config[:config][:appDataDir] = File.expand_path('~/.gemini/antigravity')
 
       config
+    end
+
+    DEFAULT_HARNESS_SIDE_TOOLS = {
+      listDir: { enabled: true },
+      viewFile: { enabled: true },
+      grepSearch: { enabled: true },
+      find: { enabled: true },
+      writeToFile: { enabled: true },
+      fileEdit: { enabled: true },
+      readUrlContent: { enabled: true },
+      searchWeb: { enabled: true }
+    }.freeze
+
+    # Path skills -> skillsPaths (proto field 9). Inline skills have no path and
+    # must go through skillsConfig.skills[].skill; when both kinds exist, path
+    # skills become skillsConfig directoryPath sources (the harness rejects
+    # skillsPaths + skillsConfig together, like the Python SDK).
+    def add_skills_config(cfg)
+      paths = @skills.select(&:path).map(&:path)
+      inline = @skills.reject(&:path)
+      if inline.empty?
+        cfg[:skillsPaths] = paths unless paths.empty?
+        return
+      end
+
+      sources = paths.map { |p| { directoryPath: p } }
+      sources += inline.map { |sk| { skill: { name: sk.name, description: sk.description, content: sk.instructions } } }
+      cfg[:skillsConfig] = { enabled: true, skills: sources }
     end
 
     def load_single_skill(skill_path)

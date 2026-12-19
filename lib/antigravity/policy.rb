@@ -210,14 +210,21 @@ module Antigravity
     # ------------------------------------------------------------------
 
     # Human-friendly tool name aliases → harness tool names
+    # Harness lifecycle hooks (PRE_TOOL) report built-ins by their proto field
+    # names (create_file, edit_file, list_directory, ...): map those too, so one
+    # rule gates the tool whatever name it arrives with.
     TOOL_ALIASES = {
       read_file: :view_file,
       read: :view_file,
       write_file: :write_to_file,
       write: :write_to_file,
-      edit: :replace_file_content,
-      edit_file: :replace_file_content,
       create_file: :write_to_file,
+      edit: :file_edit,
+      edit_file: :file_edit,
+      replace_file_content: :file_edit,
+      list_directory: :list_dir,
+      search_directory: :grep_search,
+      find_file: :find,
       shell: :run_command,
       exec: :run_command,
     }.freeze
@@ -312,7 +319,8 @@ module Antigravity
     alias cmds cmd
 
     PATH_ARG_KEYS = %w[path Path file File target Target file_path FilePath target_file TargetFile
-                       AbsolutePath absolute_path].freeze
+                       AbsolutePath absolute_path directory_path DirectoryPath DirectoryPathUri
+                       output_path script_path ScriptPath SearchPath].freeze
 
     # Glob match on any path-like argument (full path OR basename).
     # Globs starting with `~` are expanded to the home directory.
@@ -325,7 +333,7 @@ module Antigravity
         path_arg = PATH_ARG_KEYS.lazy.map { |k| args[k.to_sym] || args[k] }.find(&:itself)
         next false unless path_arg
 
-        path_arg = path_arg.to_s
+        path_arg = path_arg.to_s.sub(%r{\Afile://}, '') # harness sends file:///abs URIs
         full = path_arg.start_with?('~') ? File.expand_path(path_arg) : path_arg
         basename = File.basename(full)
         # Match against full path OR basename (e.g., '.env' matches '/tmp/foo/.env')
