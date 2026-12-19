@@ -28,7 +28,7 @@ All notable changes to this project will be documented in this file.
 * 🐛 **`:riccardo` preset, `Policy.from_gemini_config`, `Policy#to_ruby_dsl` / `#save_ruby_dsl`, `cmds`/`paths`** were documented (SKILL.md, conductor track) and spec'd but missing from `lib/` (`policy/riccardo.rb` was never required and used `cmd(%w[...])`, which never matches, plus an undefined `confirm_all`). Implemented them; specs were correct and are unchanged.
 * 🏠 `path` globs and arguments expand `~`; `cmd`/`path` accept arrays.
 ### CI
-* 🧪 GitHub Actions unit suite on Ruby 3.2 / 3.3 / 3.4 (+ `head`, allowed to fail) with README badge (GHI #30).
+* 🧪 GitHub Actions unit suite on Ruby 3.3 / 3.4 (+ `head`, allowed to fail) with README badge (GHI #30). Ruby 3.2 (EOL) is not tested: the dev lockfile (Bundler 4, rubocop → parallel 2.x) needs Ruby >= 3.3.
 * 🔒 Hermetic unit suite (no `GEMINI_API_KEY`, no git identity needed). `Agent#build_harness_config` now honours `Antigravity.configure { |c| c.api_key = ... }` (was reading only the env var); `Console#workspace_scan` reports the branch of a fresh repo with no commits (`git symbolic-ref`, was `HEAD`).
 
 ## [0.8.4] - 2026-12-19 🔌 Talk to today's localharness again (GHI #34)

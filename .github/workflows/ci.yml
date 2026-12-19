@@ -12,15 +12,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ruby: ['3.2', '3.3', '3.4', 'head']
+        # Ruby 3.2 is EOL (2026-03) and the dev lockfile (rubocop -> parallel 2.x,
+        # Bundler 4) needs >= 3.3, so 3.2 is not tested here.
+        ruby: ['3.3', '3.4', 'head']
     continue-on-error: ${{ matrix.ruby == 'head' }}
     steps:
       - uses: actions/checkout@v4
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ matrix.ruby }}
-          # Bundler 4 (Gemfile.lock BUNDLED WITH) no longer runs on Ruby 3.2.
-          bundler: ${{ matrix.ruby == '3.2' && '2' || 'Gemfile.lock' }}
           bundler-cache: true
       - name: Unit specs
         run: bundle exec rspec --tag '~integration' spec/
