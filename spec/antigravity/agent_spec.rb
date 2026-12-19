@@ -91,6 +91,15 @@ RSpec.describe Antigravity::Agent do
   end
 
   context "harness config wiring" do
+    # Hermetic: build_harness_config needs an API key; CI has none.
+    around do |ex|
+      saved = Antigravity.config.api_key
+      Antigravity.config.api_key = 'test-key-not-real'
+      ex.run
+    ensure
+      Antigravity.config.api_key = saved
+    end
+
     it "includes skillsPaths in harness config" do
       a = described_class.new(
         skills: [File.join(fixtures, "single-skill")],

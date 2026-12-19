@@ -682,7 +682,10 @@ module Antigravity
       git_branch = nil
       git_dir = File.join(path, '.git')
       if Dir.exist?(git_dir)
-        git_branch = `cd #{Shellwords.escape(path)} && git rev-parse --abbrev-ref HEAD 2>/dev/null`.strip
+        # symbolic-ref works on unborn branches (fresh `git init`, no commit yet);
+        # rev-parse covers detached HEADs (returns 'HEAD').
+        dir = Shellwords.escape(path)
+        git_branch = `cd #{dir} && (git symbolic-ref --short -q HEAD || git rev-parse --abbrev-ref HEAD) 2>/dev/null`.strip
         git_branch = nil if git_branch.empty?
       end
 

@@ -284,6 +284,19 @@ RSpec.describe Antigravity::Console do
       expect(result[:git_branch]).to eq('test-branch')
     end
 
+    it 'detects git branch on a fresh repo with no commits (CI has no git identity)' do
+      system("cd #{tmpdir} && git init -q && git checkout -q -b fresh-branch 2>/dev/null")
+      result = console.send(:workspace_scan, tmpdir)
+      expect(result[:git_branch]).to eq('fresh-branch')
+    end
+
+    it 'detects git branch (with identity)' do
+      system("cd #{tmpdir} && git init -q && git checkout -q -b test-branch 2>/dev/null && " \
+             "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init 2>/dev/null")
+      result = console.send(:workspace_scan, tmpdir)
+      expect(result[:git_branch]).to eq('test-branch')
+    end
+
     it 'reads VERSION file' do
       File.write(File.join(tmpdir, 'VERSION'), '1.2.3')
       result = console.send(:workspace_scan, tmpdir)

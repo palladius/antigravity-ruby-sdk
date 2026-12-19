@@ -316,9 +316,9 @@ module Antigravity
     end
 
     def build_harness_config
-      api_key = ENV.fetch('GEMINI_API_KEY') {
-        raise ConfigError, 'GEMINI_API_KEY environment variable is required'
-      }
+      # Antigravity.configure { |c| c.api_key = ... } wins over the env var.
+      api_key = [Antigravity.config.api_key, ENV['GEMINI_API_KEY']].find { |k| k && !k.empty? }
+      raise ConfigError, 'GEMINI_API_KEY environment variable is required' unless api_key
 
       config = {
         config: {

@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 * 🏠 `path` globs and arguments expand `~`; `cmd`/`path` accept arrays.
 ### CI
 * 🧪 GitHub Actions unit suite on Ruby 3.2 / 3.3 / 3.4 (+ `head`, allowed to fail) with README badge (GHI #30).
+* 🔒 Hermetic unit suite (no `GEMINI_API_KEY`, no git identity needed). `Agent#build_harness_config` now honours `Antigravity.configure { |c| c.api_key = ... }` (was reading only the env var); `Console#workspace_scan` reports the branch of a fresh repo with no commits (`git symbolic-ref`, was `HEAD`).
 
 ## [0.8.4] - 2026-12-19 🔌 Talk to today's localharness again (GHI #34)
 ### Fixes
